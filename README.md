@@ -49,7 +49,7 @@ From the Steam Deck ([install the app](https://github.com/Coldport/SpotMicroROS2
 | Path | What it is |
 |---|---|
 | `src/spot_micro_bringup` | `robot.launch.py`: lidar, IMU, camera, URDF, SLAM |
-| `src/spot_micro_move` | `gait_node` (walk / sentry / calibration / tricks), `nav_node` (A* auto nav), `track_node` |
+| [`src/spot_micro_move`](src/spot_micro_move/README.md) | `gait_node` (walk / sentry / calibration / tricks), `nav_node` (A* auto nav), `track_node` |
 | `src/spot_micro_deck` | `deck_bridge` (MQTT ⇄ ROS), `stack_launcher`, Bluetooth Wi-Fi provisioning |
 | `src/spot_micro_imu` | BNO055 driver |
 | `src/spot_micro_camera` | auto-detects the D405 or a USB webcam |

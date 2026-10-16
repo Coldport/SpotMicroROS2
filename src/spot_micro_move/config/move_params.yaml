@@ -17,6 +17,17 @@
       arm_hold_s: 3.0
       arm_leg_stagger_s: 1.0     # on arm, power legs up one at a time this far apart (limits current surge)
       joy_timeout_s: 0.5         # no Joy for this long -> force-disarm
+      # Servo driver power MOSFET (see SERVO POWER / PARK in gait_node.py). On arm the
+      # power comes on first; on disarm (chord or lost Deck) the body lowers to park_z,
+      # rests park_hold_s, then the servos are released and power is cut last.
+      # Estop still cuts power immediately.
+      servo_power_gpio: 17           # BCM GPIO17 = header pin 11; -1 = no MOSFET fitted
+      servo_power_active_high: true  # false if the driver turns ON with the pin LOW
+      servo_power_on_delay_s: 0.3    # let the board boot before opening the PCA9685
+      park_on_disarm: true
+      park_z: 50.0                   # mm leg height with the belly on the floor (tune: lower = belly down sooner)
+      park_speed: 40.0               # mm/s lowering speed
+      park_hold_s: 5.0               # rest on the belly this long before powering off
       # Smoothness: intermediate foot points per step = control_hz / gait_freq. The servos
       # only pick up a new position once per PWM frame, so control_hz above servo_pwm_hz
       # adds nothing; raise both together. 50 is the standard analog-servo rate; if servos

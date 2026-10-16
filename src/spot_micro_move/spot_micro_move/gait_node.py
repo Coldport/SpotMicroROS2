@@ -24,6 +24,20 @@ releases all servos (goes limp). Any of these also force a disarm: `estop_button
 the Deck connection, or `joy_topic` going quiet longer than `joy_timeout_s` —
 each requires the full arm hold again afterward, on purpose.
 
+SERVO POWER: `servo_power_gpio` (default 17, -1 = not fitted) drives the
+MOSFET that switches the servo driver's power (`servo_power_active_high`
+false if your MOSFET switches on with the pin low). It is the first thing on
+when arming: power on, wait `servo_power_on_delay_s`, (re)open the PCA9685,
+then engage the legs. It is the last thing off: PWM released, then power cut.
+The PCA9685 is re-initialised on every arm, since it may have lost power.
+
+PARK: a chord disarm or a lost Deck connection doesn't drop the robot. It
+lowers every foot to `park_z` (belly on the floor) at `park_speed` mm/s,
+holds there `park_hold_s` (default 5s), then releases the servos and cuts
+their power. The robot stays ARMED until then; sticks and modes are ignored.
+Estop (and an I2C fault, or node shutdown) still cuts everything at once,
+also in the middle of a park.
+
 On arming, legs are powered up one at a time (`arm_leg_stagger_s` apart,
 default 0.4s) rather than all twelve servos at once, to limit the inrush
 current surge on the servo supply. The confirmation jiggle runs after the last
@@ -270,6 +284,7 @@ from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformL
 from spot_micro_deck.chord import ChordDetector, DoubleTap, Repeat, TapCounter
 from spot_micro_deck.protocol import AXIS_NAMES, BUTTON_NAMES
 from spot_micro_ik import Dog, load_calibration
+from spot_micro_ik.hardware import ServoPower
 from spot_micro_ik.calibration import JOINTS, fit_joint, save_offsets, with_cal, with_offset
 from spot_micro_ik.dog import DEFAULT_STAND_POSE
 from spot_micro_ik.leg import RIGHT_LEGS
@@ -377,6 +392,13 @@ class GaitNode(Node):
         self.declare_parameter('arm_hold_s', 3.0)
         self.declare_parameter('arm_leg_stagger_s', 0.4)  # delay between legs powering up on arm
         self.declare_parameter('joy_timeout_s', 0.5)
+        self.declare_parameter('servo_power_gpio', -1)        # BCM pin to the servo-driver MOSFET; -1 = none
+        self.declare_parameter('servo_power_active_high', True)
+        self.declare_parameter('servo_power_on_delay_s', 0.3)  # after power-on, before the PCA9685 is opened
+        self.declare_parameter('park_on_disarm', True)        # lower to the belly before cutting power (PARK)
+        self.declare_parameter('park_z', 50.0)                # mm leg height with the belly on the floor
+        self.declare_parameter('park_speed', 40.0)            # mm/s max foot speed while lowering
+        self.declare_parameter('park_hold_s', 5.0)            # rest on the belly this long, then power off
         self.declare_parameter('control_hz', 50.0)
         self.declare_parameter('servo_pwm_hz', 50)         # PCA9685 PWM rate; servos see one update per PWM frame
         self.declare_parameter('stick_deadzone', 0.08)
@@ -522,7 +544,19 @@ class GaitNode(Node):
         self._calibration = load_calibration(self._calibration_path)
         self._pwm_hz = int(p('servo_pwm_hz').value)
         self.dog = None
-        self._open_servos()   # opens I2C now; starts disarmed below
+        gpio = int(p('servo_power_gpio').value)
+        self._power = None
+        if gpio >= 0:
+            self._power = ServoPower(gpio, bool(p('servo_power_active_high').value))   # starts OFF
+            self.get_logger().info(f'Servo driver power on GPIO{gpio}: OFF until armed.')
+        else:
+            self._open_servos()   # no power switch: the board is always on, open I2C now
+        self._park_on_disarm = bool(p('park_on_disarm').value)
+        self._park_z = float(p('park_z').value)
+        self._park_speed = float(p('park_speed').value)
+        self._park_hold_s = float(p('park_hold_s').value)
+        self._parking = None             # {'reason', 'hold_until'} while PARK runs
+        self._power_wait = 0             # control ticks left before the powered-up board is opened
 
         self._armed = False
         self._arm_chord = ChordDetector([_BTN[n] for n in arm_buttons], arm_hold_s)
@@ -665,6 +699,7 @@ class GaitNode(Node):
         self._control_dt = 1.0 / float(p('control_hz').value)
         self._jiggle_ticks_per_step = max(1, round(0.12 / self._control_dt))
         self._engage_ticks_per_leg = max(1, round(float(p('arm_leg_stagger_s').value) / self._control_dt))
+        self._power_on_ticks = max(1, round(float(p('servo_power_on_delay_s').value) / self._control_dt))
         self.create_timer(self._control_dt, self._control_loop)
 
         # Registered last: rclpy runs these on every set, declare_parameter included.
@@ -969,6 +1004,9 @@ class GaitNode(Node):
         except OSError:
             pass
         self.dog = None   # force a full re-init on the next arm
+        self._parking = None
+        self._power_wait = 0
+        self._power_off()
         self.get_logger().error(
             f'I2C error talking to the servos ({err}){" — DISARMED" if was_armed else ""}. '
             f'Likely a servo-supply brownout or loose I2C wiring. Hold the arm chord to retry.')
@@ -977,6 +1015,13 @@ class GaitNode(Node):
         now = time.monotonic()
         dt = max(0.0, now - self._last_tick)
         self._last_tick = now
+
+        if self._parking is not None:
+            if self._joy_fresh() and self._last_joy.buttons[_BTN[self._estop_button]]:
+                self._disarm('estop while parking')
+            else:
+                self._park_tick(now, dt)
+            return
 
         if not self._joy_fresh():
             self._t = 0.0
@@ -990,7 +1035,7 @@ class GaitNode(Node):
             self._imu_cal_chord.reset()
             self._trick_tapper.reset()
             if self._armed:
-                self._disarm('lost Joy/Deck connection')
+                self._start_park('lost Joy/Deck connection')
             elif self._mode == 'imu_calib':
                 self._end_imu_cal('IMU calibration cancelled: lost the Deck', False)
             return
@@ -1020,6 +1065,12 @@ class GaitNode(Node):
             if self._mode == 'imu_calib':
                 self._imu_cal_tick(now, dt)   # by hand: nothing is commanded
             return   # idle: servos released, nothing to command
+
+        if self._power_wait:
+            self._power_wait -= 1
+            if not self._power_wait and self.dog is None and not self._open_servos():
+                self._disarm('servo board did not answer after power-on')
+            return
 
         if self._engage_queue:
             self._engage_tick_step()
@@ -1464,7 +1515,8 @@ class GaitNode(Node):
         imu_zero = self._imu_zero_chord.update(joy.buttons, now)
         imu_cal = self._imu_cal_chord.update(joy.buttons, now)
         trick = self._trick_input(joy, now)
-        ready = self._armed and not self._engage_queue and not self._jiggle_queue
+        ready = (self._armed and not self._engage_queue and not self._jiggle_queue
+                 and not self._power_wait and self._parking is None)
         if self._mode in TUNE_MODES:
             return   # driven from the Deck's Tune screen; it ends them (or B / disarm)
 
@@ -2018,7 +2070,8 @@ class GaitNode(Node):
         except (ValueError, KeyError, TypeError):
             self.get_logger().warn(f'Bad tune command: {msg.data!r}')
             return
-        ready = self._armed and not self._engage_queue and not self._jiggle_queue
+        ready = (self._armed and not self._engage_queue and not self._jiggle_queue
+                 and not self._power_wait and self._parking is None)
         if name in ('autotune_start', 'servo_start'):
             target = 'autotune' if name == 'autotune_start' else 'servo_cal'
             if self._mode == target:
@@ -2295,9 +2348,13 @@ class GaitNode(Node):
     def _toggle_armed(self):
         if self._armed:
             self._jiggle_queue = []
-            self._disarm('chord')
+            self._start_park('chord')
         else:
-            if self.dog is None and not self._open_servos():
+            if self._power is not None:
+                self._power.on()   # first thing on; the board is opened once it has had time to boot
+                self._power_wait = self._power_on_ticks
+                self.get_logger().info(f'Servo driver power ON (GPIO{self._power.gpio}).')
+            elif self.dog is None and not self._open_servos():
                 return   # stay disarmed; _open_servos logged why
             if self._mode == 'imu_calib':
                 self._end_imu_cal('IMU calibration cancelled: armed', False)
@@ -2319,13 +2376,58 @@ class GaitNode(Node):
             self._engage_tick = 0
             self._start_confirmation_jiggle()   # runs once every leg has engaged
 
+    def _start_park(self, reason):
+        """Disarm gently (see PARK): lower onto the belly, rest, then power off.
+        Falls back to an immediate disarm if nothing is standing yet."""
+        if not self._park_on_disarm or self.dog is None or self._power_wait:
+            self._disarm(reason)
+            return
+        self._exit_mode()
+        self._jiggle_queue = []
+        self._t = 0.0
+        if self._feet is None:   # still engaging: legs sit at (or are about to get) their stand pose
+            self._feet = {leg: self._neutral(leg) for leg in LEGS}
+        self._engage_queue = []
+        self._parking = {'reason': reason, 'hold_until': None}
+        self.get_logger().warn(f'PARKING ({reason}): lowering onto the belly, then powering off. '
+                               f'"{self._estop_button}" cuts power now.')
+
+    def _park_tick(self, now, dt):
+        # Ease leveling/stab corrections out, so no leg is left pushing once the belly is down.
+        k = max(0.0, 1.0 - dt / 0.5)
+        self._level_roll *= k
+        self._level_pitch *= k
+        self._decay_stab(dt)
+        targets = {leg: self._neutral(leg)[:2] + [self._park_z] for leg in LEGS}
+        down = self._move_toward(targets, dt, self._park_speed)
+        if self._parking['hold_until'] is None:
+            if down:
+                self._parking['hold_until'] = now + self._park_hold_s
+                self.get_logger().info(f'Parked on the belly; powering off in {self._park_hold_s:.0f}s.')
+        elif now >= self._parking['hold_until']:
+            self._disarm(self._parking['reason'])
+
+    def _power_off(self):
+        """Cut the servo driver's power (last thing off). The board loses its
+        setup, so it is re-opened on the next arm."""
+        if self._power is None:
+            return
+        was_on = self._power.is_on
+        self._power.off()
+        self.dog = None
+        if was_on:
+            self.get_logger().info(f'Servo driver power OFF (GPIO{self._power.gpio}).')
+
     def _disarm(self, reason):
+        self._parking = None
+        self._power_wait = 0
         try:
             if self.dog is not None:
                 self.dog.release()
         except OSError as e:
             self._on_i2c_fault(e)
             return
+        self._power_off()
         self._armed = False
         self._publish_armed()
         self._exit_mode()
@@ -2385,6 +2487,8 @@ class GaitNode(Node):
                 self.dog.release()
         except Exception:
             pass
+        if self._power is not None:
+            self._power.close()   # last thing off
         super().destroy_node()
 
 

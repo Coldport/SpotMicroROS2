@@ -52,6 +52,40 @@ class ServoDriver:
             self._servos[ch].angle = None
 
 
+class ServoPower:
+    """GPIO pin driving the MOSFET that switches the servo driver's power.
+
+    Kept apart from ServoDriver on purpose: it has to keep working after an
+    I2C fault, and switching the board off is what makes digital servos (which
+    hold position without pulses) actually go limp. Starts OFF.
+    """
+
+    def __init__(self, gpio, active_high=True):
+        import board
+        import digitalio
+
+        self.gpio = gpio
+        self._on_value = bool(active_high)
+        self._pin = digitalio.DigitalInOut(getattr(board, f'D{gpio}'))
+        self._pin.switch_to_output(value=not self._on_value)
+        self.is_on = False
+
+    def on(self):
+        self._pin.value = self._on_value
+        self.is_on = True
+
+    def off(self):
+        self._pin.value = not self._on_value
+        self.is_on = False
+
+    def close(self):
+        """Switch off and free the pin."""
+        try:
+            self.off()
+        finally:
+            self._pin.deinit()
+
+
 class DryRunDriver:
     """Drop-in replacement for ServoDriver that touches no hardware.
 
