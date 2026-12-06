@@ -56,7 +56,21 @@ class Bno055:
     def __init__(self, bus_num=1, address=0x28):
         self._address = address
         self._bus = SMBus(bus_num)
+        try:
+            self._init_chip()
+        except Exception:
+            self.close()
+            raise
 
+    def close(self):
+        """Free the I2C bus handle (before re-initialising after a fault)."""
+        try:
+            self._bus.close()
+        except OSError:
+            pass
+
+    def _init_chip(self):
+        address = self._address
         time.sleep(_BOOT_DELAY_S)
         chip_id = self._bus.read_byte_data(self._address, _CHIP_ID_REG)
         if chip_id != _EXPECTED_CHIP_ID:
