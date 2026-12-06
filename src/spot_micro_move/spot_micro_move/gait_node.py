@@ -32,11 +32,20 @@ then engage the legs. It is the last thing off: PWM released, then power cut.
 The PCA9685 is re-initialised on every arm, since it may have lost power.
 
 PARK: a chord disarm or a lost Deck connection doesn't drop the robot. It
-lowers every foot to `park_z` (belly on the floor) at `park_speed` mm/s,
+moves every foot to `park_z` (belly on the floor) at `park_speed` mm/s, with
+the feet `park_x_back` mm further back than the stance (same x sign as
+`stance_x_*`; keeps the servos from being left pushing on the joints),
 holds there `park_hold_s` (default 5s), then releases the servos and cuts
 their power. The robot stays ARMED until then; sticks and modes are ignored.
 Estop (and an I2C fault, or node shutdown) still cuts everything at once,
 also in the middle of a park.
+
+B BUTTON / LIGHTS: `estop_button` (default b) is a long press — held for
+`estop_hold_s` (default 0.5s) it e-stops: disarms at once, no park, also
+mid-park. A short press (let go sooner) of `lights_button` (default also b)
+toggles the front lights on `lights_gpio` (BCM, default 27; HIGH = on, -1 =
+none), armed or not. If the two buttons differ, the lights button toggles on
+any press and `estop_hold_s` still applies to the estop; 0 = estop on touch.
 
 On arming, legs are powered up one at a time (`arm_leg_stagger_s` apart,
 default 0.4s) rather than all twelve servos at once, to limit the inrush
@@ -284,7 +293,7 @@ from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformL
 from spot_micro_deck.chord import ChordDetector, DoubleTap, Repeat, TapCounter
 from spot_micro_deck.protocol import AXIS_NAMES, BUTTON_NAMES
 from spot_micro_ik import Dog, load_calibration
-from spot_micro_ik.hardware import ServoPower
+from spot_micro_ik.hardware import GpioSwitch, ServoPower
 from spot_micro_ik.calibration import JOINTS, fit_joint, save_offsets, with_cal, with_offset
 from spot_micro_ik.dog import DEFAULT_STAND_POSE
 from spot_micro_ik.leg import RIGHT_LEGS
@@ -388,6 +397,9 @@ class GaitNode(Node):
         self.declare_parameter('z_max', 220.0)
         self.declare_parameter('speed_scale', 0.5)        # scales stick input -> stride
         self.declare_parameter('estop_button', 'b')
+        self.declare_parameter('estop_hold_s', 0.5)        # B held this long = estop; shorter = lights
+        self.declare_parameter('lights_button', 'b')       # short press: front lights on/off
+        self.declare_parameter('lights_gpio', 27)          # BCM pin, HIGH = lights on; -1 = none
         self.declare_parameter('arm_buttons', ['l3', 'r3'])
         self.declare_parameter('arm_hold_s', 3.0)
         self.declare_parameter('arm_leg_stagger_s', 0.4)  # delay between legs powering up on arm
@@ -397,6 +409,7 @@ class GaitNode(Node):
         self.declare_parameter('servo_power_on_delay_s', 0.3)  # after power-on, before the PCA9685 is opened
         self.declare_parameter('park_on_disarm', True)        # lower to the belly before cutting power (PARK)
         self.declare_parameter('park_z', 50.0)                # mm leg height with the belly on the floor
+        self.declare_parameter('park_x_back', 30.0)           # mm feet further back than the stance when parked
         self.declare_parameter('park_speed', 40.0)            # mm/s max foot speed while lowering
         self.declare_parameter('park_hold_s', 5.0)            # rest on the belly this long, then power off
         self.declare_parameter('control_hz', 50.0)
@@ -536,6 +549,22 @@ class GaitNode(Node):
                 raise ValueError(f"height button '{name}' not in {BUTTON_NAMES}")
         if self._estop_button not in _BTN:
             raise ValueError(f"estop_button '{self._estop_button}' not in {BUTTON_NAMES}")
+        self._estop_hold_s = max(float(p('estop_hold_s').value), 0.0)
+        self._lights_button = str(p('lights_button').value)
+        if self._lights_button not in _BTN:
+            raise ValueError(f"lights_button '{self._lights_button}' not in {BUTTON_NAMES}")
+        self._estop_down_since = None    # when the estop button went down (None = up)
+        self._estop_fired = False        # the current press already e-stopped
+        self._lights_was_down = False
+        self._lights = None
+        lights_gpio = int(p('lights_gpio').value)
+        if lights_gpio >= 0:
+            try:
+                self._lights = GpioSwitch(lights_gpio)   # starts OFF
+                self.get_logger().info(f'Front lights on GPIO{lights_gpio}: short-press '
+                                       f'"{self._lights_button}" to toggle.')
+            except Exception as e:   # pin busy, no permission, ...
+                self.get_logger().error(f'Cannot drive the front lights on GPIO{lights_gpio} ({e}).')
         for name in arm_buttons:
             if name not in _BTN:
                 raise ValueError(f"arm_buttons entry '{name}' not in {BUTTON_NAMES}")
@@ -553,6 +582,7 @@ class GaitNode(Node):
             self._open_servos()   # no power switch: the board is always on, open I2C now
         self._park_on_disarm = bool(p('park_on_disarm').value)
         self._park_z = float(p('park_z').value)
+        self._park_x_back = float(p('park_x_back').value)
         self._park_speed = float(p('park_speed').value)
         self._park_hold_s = float(p('park_hold_s').value)
         self._parking = None             # {'reason', 'hold_until'} while PARK runs
@@ -713,7 +743,7 @@ class GaitNode(Node):
             f'Listening on {p("joy_topic").value}. '
             f'Hold "{"+".join(arm_buttons)}" for {arm_hold_s:.0f}s to arm/disarm, '
             f'sticks walk once armed, "{self._up_button}"/"{self._down_button}" raise/lower, '
-            f'"{self._estop_button}" to go limp. Once armed: double-tap "{sentry_button}" '
+            f'hold "{self._estop_button}" {self._estop_hold_s:g}s to e-stop. Once armed: double-tap "{sentry_button}" '
             f'for sentry (pose in place), hold "{"+".join(calib_buttons)}" for calibration, '
             f'tap "{trick_button}" (or hold it + D-pad) for tricks, double-tap "{nav_button}" for auto nav. '
             f'Hold "{"+".join(imu_zero_buttons)}" to zero the IMU, '
@@ -1016,14 +1046,19 @@ class GaitNode(Node):
         dt = max(0.0, now - self._last_tick)
         self._last_tick = now
 
+        estop = self._buttons_b(now) if self._joy_fresh() else False
+
         if self._parking is not None:
-            if self._joy_fresh() and self._last_joy.buttons[_BTN[self._estop_button]]:
+            if estop:
                 self._disarm('estop while parking')
             else:
                 self._park_tick(now, dt)
             return
 
         if not self._joy_fresh():
+            self._estop_down_since = None
+            self._estop_fired = False
+            self._lights_was_down = False
             self._t = 0.0
             self._arm_chord.reset()
             self._arm_progress = 0
@@ -1052,7 +1087,7 @@ class GaitNode(Node):
             self._toggle_armed()
         self._mode_inputs(joy, now)
 
-        if joy.buttons[_BTN[self._estop_button]]:
+        if estop:   # held past estop_hold_s; stays True while it is still held
             self._jiggle_queue = []
             if self._armed:
                 self._disarm('estop')
@@ -2376,6 +2411,38 @@ class GaitNode(Node):
             self._engage_tick = 0
             self._start_confirmation_jiggle()   # runs once every leg has engaged
 
+    def _buttons_b(self, now):
+        """Long press of estop_button -> True (e-stop; stays True while held).
+        Short press of lights_button -> toggles the lights on release (see B BUTTON)."""
+        buttons = self._last_joy.buttons
+        down = bool(buttons[_BTN[self._estop_button]])
+        shared = self._lights_button == self._estop_button
+        if down:
+            if self._estop_down_since is None:
+                self._estop_down_since = now
+            if now - self._estop_down_since >= self._estop_hold_s:
+                self._estop_fired = True
+        else:
+            if shared and self._estop_down_since is not None and not self._estop_fired:
+                self._toggle_lights()
+            self._estop_down_since = None
+            self._estop_fired = False
+        if not shared:
+            ldown = bool(buttons[_BTN[self._lights_button]])
+            if ldown and not self._lights_was_down:
+                self._toggle_lights()
+            self._lights_was_down = ldown
+        return self._estop_fired
+
+    def _toggle_lights(self):
+        if self._lights is None:
+            self.get_logger().info('Lights button pressed, but no lights_gpio is set up.',
+                                   throttle_duration_sec=10.0)
+            return
+        self._lights.toggle()
+        self.get_logger().info(f'Front lights {"ON" if self._lights.is_on else "OFF"} '
+                               f'(GPIO{self._lights.gpio}).')
+
     def _start_park(self, reason):
         """Disarm gently (see PARK): lower onto the belly, rest, then power off.
         Falls back to an immediate disarm if nothing is standing yet."""
@@ -2390,7 +2457,7 @@ class GaitNode(Node):
         self._engage_queue = []
         self._parking = {'reason': reason, 'hold_until': None}
         self.get_logger().warn(f'PARKING ({reason}): lowering onto the belly, then powering off. '
-                               f'"{self._estop_button}" cuts power now.')
+                               f'Hold "{self._estop_button}" to cut power now.')
 
     def _park_tick(self, now, dt):
         # Ease leveling/stab corrections out, so no leg is left pushing once the belly is down.
@@ -2398,7 +2465,10 @@ class GaitNode(Node):
         self._level_roll *= k
         self._level_pitch *= k
         self._decay_stab(dt)
-        targets = {leg: self._neutral(leg)[:2] + [self._park_z] for leg in LEGS}
+        targets = {}
+        for leg in LEGS:
+            x, y, _ = self._neutral(leg)
+            targets[leg] = [x + self._park_x_back, y, self._park_z]
         down = self._move_toward(targets, dt, self._park_speed)
         if self._parking['hold_until'] is None:
             if down:
@@ -2489,6 +2559,8 @@ class GaitNode(Node):
             pass
         if self._power is not None:
             self._power.close()   # last thing off
+        if self._lights is not None:
+            self._lights.close()
         super().destroy_node()
 
 

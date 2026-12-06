@@ -25,6 +25,13 @@ also save the result into `params_files` so it survives a restart:
   axis_calib/right  } nose up (call them in that order); the last call works
   axis_calib/front  } out the mount from all five (mount.calibrate_mount) and
   axis_calib/back   } saves it
+
+RECONNECT: the node never exits over a missing or failing chip. If the BNO055
+can't be opened (at startup, or e.g. while the I2C bus is down), it retries
+every `retry_interval_s`. Once running, if no good reading has come in for
+`reconnect_after_s` — read errors, or an all-zero quaternion, which is what a
+chip that reset itself (brownout) reports — it closes the bus and
+re-initialises the chip the same way.
 """
 
 import collections
@@ -42,6 +49,8 @@ from spot_micro_imu.bno055 import Bno055
 
 # Gravity is averaged over this much of the latest readings for a capture.
 _CAPTURE_S = 0.5
+# After a (re)connect, extra time allowed for fusion to start before the chip counts as lost.
+_FUSION_START_S = 3.0
 
 # The BNO055 doesn't report per-sample covariance — these are rough, fixed
 # placeholders (order-of-magnitude from the datasheet's noise specs), not a
@@ -70,6 +79,8 @@ class Bno055Node(Node):
         self.declare_parameter('yaw_offset_deg', 0.0)
         # ':'-separated params files to save the mount into (imu.launch.py sets it).
         self.declare_parameter('params_files', '')
+        self.declare_parameter('reconnect_after_s', 2.0)   # no good reading this long -> re-init the chip
+        self.declare_parameter('retry_interval_s', 3.0)    # between attempts while the chip is missing
 
         self._frame_id = self.get_parameter('frame_id').value
         address = self.get_parameter('i2c_address').value
@@ -87,7 +98,14 @@ class Bno055Node(Node):
         self._raw = collections.deque()      # (time, sensor-frame quaternion)
         self._captures = {}                  # axis calibration: step -> (up vector, quaternion)
 
-        self._sensor = Bno055(bus_num=1, address=address)
+        self._address = address
+        self._reconnect_after = float(self.get_parameter('reconnect_after_s').value)
+        self._retry_interval = float(self.get_parameter('retry_interval_s').value)
+        self._sensor = None
+        self._last_good = time.monotonic()   # last valid reading (or (re)connect)
+        self._next_try = 0.0                 # monotonic time of the next connect attempt
+        self._lost_logged = False
+        self._connect()
 
         self._imu_pub = self.create_publisher(Imu, 'imu/data', 10)
         self._mag_pub = self.create_publisher(MagneticField, 'imu/mag', 10)
@@ -101,12 +119,47 @@ class Bno055Node(Node):
                                 lambda req, resp, step=step: self._srv_axis_calib(step, resp))
 
         self.get_logger().info(
-            f'BNO055 ready on I2C address {hex(address)}, publishing at {rate_hz} Hz. '
+            f'BNO055 node on I2C address {hex(address)}, publishing at {rate_hz} Hz. '
             'Move the robot through the air in a slow figure-8 to calibrate the '
             'gyro/accel/magnetometer (calibration status is logged every 5s until full). '
             f'Mount: {mount.describe(self._mount)}, yaw offset {self._yaw0:+.1f} deg.')
 
+    # ── connection (see RECONNECT) ─────────────────────────────────────────
+
+    def _connect(self):
+        """Try to (re)initialise the chip. Returns True when it is up."""
+        self._next_try = time.monotonic() + self._retry_interval
+        try:
+            sensor = Bno055(bus_num=1, address=self._address)
+        except (OSError, RuntimeError) as exc:
+            self.get_logger().warn(
+                f'BNO055 not answering on I2C {hex(self._address)} ({exc}); '
+                f'retrying every {self._retry_interval:.0f}s.', throttle_duration_sec=30.0)
+            return False
+        self._sensor = sensor
+        # Fusion takes a moment to start (quaternion reads all zeros until then): allow it.
+        self._last_good = time.monotonic() + _FUSION_START_S
+        self._lost_logged = False
+        self.get_logger().info(f'BNO055 connected on I2C {hex(self._address)}.')
+        return True
+
+    def _drop(self, why):
+        if not self._lost_logged:
+            self.get_logger().warn(f'BNO055 lost ({why}) — re-initialising it.')
+            self._lost_logged = True
+        if self._sensor is not None:
+            self._sensor.close()
+            self._sensor = None
+        self._next_try = 0.0   # try straight away
+
+    def _check_stale(self):
+        idle = time.monotonic() - self._last_good
+        if idle > self._reconnect_after:
+            self._drop(f'no good reading for {idle:.1f}s')
+
     def _publish_readings(self):
+        if self._sensor is None and (time.monotonic() < self._next_try or not self._connect()):
+            return
         try:
             quat = self._sensor.read_quaternion()
             gyro = self._sensor.read_gyro()
@@ -116,13 +169,16 @@ class Bno055Node(Node):
         except OSError as exc:
             self.get_logger().warn(
                 f'BNO055 I2C read failed: {exc}', throttle_duration_sec=5.0)
+            self._check_stale()
             return
 
         try:
             raw_q = mount.quat_normalize(quat)
         except ValueError:
-            return   # all zeros: the chip's fusion hasn't started yet
+            self._check_stale()
+            return   # all zeros: fusion not started yet, or the chip reset itself
         t = time.monotonic()
+        self._last_good = t
         self._raw.append((t, raw_q))
         while self._raw and t - self._raw[0][0] > _CAPTURE_S:
             self._raw.popleft()
@@ -242,6 +298,8 @@ class Bno055Node(Node):
         return ''
 
     def _log_calibration(self):
+        if self._sensor is None:
+            return
         try:
             sys_cal, gyro_cal, accel_cal, mag_cal = self._sensor.read_calibration_status()
         except OSError as exc:

@@ -52,12 +52,14 @@ class ServoDriver:
             self._servos[ch].angle = None
 
 
-class ServoPower:
-    """GPIO pin driving the MOSFET that switches the servo driver's power.
+class GpioSwitch:
+    """One GPIO output that switches something on and off (BCM numbering;
+    `active_high` False if it turns ON with the pin LOW). Starts OFF.
 
-    Kept apart from ServoDriver on purpose: it has to keep working after an
-    I2C fault, and switching the board off is what makes digital servos (which
-    hold position without pulses) actually go limp. Starts OFF.
+    Used for the servo driver's power MOSFET (ServoPower) and the front lights.
+    The servo one is kept apart from ServoDriver on purpose: it has to keep
+    working after an I2C fault, and switching the board off is what makes
+    digital servos (which hold position without pulses) actually go limp.
     """
 
     def __init__(self, gpio, active_high=True):
@@ -84,6 +86,15 @@ class ServoPower:
             self.off()
         finally:
             self._pin.deinit()
+
+    def toggle(self):
+        if self.is_on:
+            self.off()
+        else:
+            self.on()
+
+
+ServoPower = GpioSwitch   # the name gait_node has always imported
 
 
 class DryRunDriver:
